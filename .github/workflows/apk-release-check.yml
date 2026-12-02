@@ -1,0 +1,98 @@
+name: Verify public APK release assets
+
+"on":
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  verify-release:
+    if: github.repository == 'pistislitae/PLFile'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check that released assets are signed, non-debug APKs
+        shell: bash
+        env:
+          REPOSITORY: ${{ github.repository }}
+          RELEASE_ID: ${{ github.event.release.id }}
+          EVENT_NAME: ${{ github.event_name }}
+          API_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import pathlib
+          import re
+          import subprocess
+          import tempfile
+          import urllib.parse
+          import urllib.request
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, request, fp, code, msg, headers, newurl):
+                  raise RuntimeError('Unexpected API redirect')
+
+          repository = os.environ['REPOSITORY']
+          if repository != 'pistislitae/PLFile':
+              raise SystemExit('Unexpected repository')
+          release_id = os.environ.get('RELEASE_ID', '')
+          if release_id and not release_id.isdecimal():
+              raise SystemExit('Invalid release ID')
+          if os.environ['EVENT_NAME'] == 'release' and not release_id:
+              raise SystemExit('Release event did not provide an ID')
+          endpoint = f'https://api.github.com/repos/{repository}/releases' + (f'/{release_id}' if release_id else '?per_page=1')
+          request = urllib.request.Request(endpoint, headers={
+              'Accept': 'application/vnd.github+json',
+              'Authorization': 'Bearer ' + os.environ['API_TOKEN'],
+              'User-Agent': 'PLFile-public-release-check',
+          })
+          with urllib.request.build_opener(NoRedirect).open(request, timeout=30) as response:
+              release = json.load(response)
+          if isinstance(release, list):
+              if not release:
+                  print('::notice::No public release exists; no APK has been verified.')
+                  raise SystemExit(0)
+              release = release[0]
+          if release.get('draft'):
+              raise SystemExit('Refusing to treat a draft as a public release')
+          assets = release.get('assets', [])
+          if not assets:
+              raise SystemExit('The public release has no APK assets')
+          sdk = pathlib.Path(os.environ['ANDROID_HOME']) / 'build-tools' / '37.0.0'
+          max_size = 256 * 1024 * 1024
+          with tempfile.TemporaryDirectory(prefix='plfile-release-check-') as directory:
+              for asset in assets:
+                  name = asset.get('name', '')
+                  size = asset.get('size')
+                  if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*\.apk', name):
+                      raise SystemExit('Release contains a non-APK or invalid asset name')
+                  if not isinstance(size, int) or not 0 < size <= max_size:
+                      raise SystemExit('APK asset size is invalid or exceeds the limit')
+                  url = asset.get('browser_download_url', '')
+                  parsed = urllib.parse.urlparse(url)
+                  if parsed.scheme != 'https' or parsed.netloc != 'github.com' or not parsed.path.startswith('/pistislitae/PLFile/releases/download/'):
+                      raise SystemExit('Unexpected APK download URL')
+                  output = pathlib.Path(directory) / name
+                  digest = hashlib.sha256()
+                  total = 0
+                  with urllib.request.urlopen(url, timeout=90) as source, output.open('wb') as target:
+                      while block := source.read(1024 * 1024):
+                          total += len(block)
+                          if total > size or total > max_size:
+                              raise SystemExit('APK download exceeded the declared size')
+                          target.write(block)
+                          digest.update(block)
+                  if total != size:
+                      raise SystemExit('APK size did not match the release metadata')
+                  subprocess.run([str(sdk / 'apksigner'), 'verify', '--verbose', str(output)], check=True)
+                  badging = subprocess.run([str(sdk / 'aapt'), 'dump', 'badging', str(output)], check=True, text=True, capture_output=True).stdout
+                  if "package: name='io.github.pistislitae.plfile'" not in badging or 'application-debuggable' in badging:
+                      raise SystemExit('APK is debuggable or does not use the production application ID')
+                  print(f'Verified {name}: {total} bytes; SHA-256 {digest.hexdigest()}')
+          PY
