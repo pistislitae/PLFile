@@ -2,6 +2,9 @@ name: Verify public APK release assets
 
 "on":
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [.github/workflows/apk-release-check.yml]
   release:
     types: [published]
 
